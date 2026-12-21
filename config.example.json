@@ -1,20 +1,15 @@
 {
   "clientId": "coloque-aqui-o-client-id-do-seu-agente-no-portal-ifood",
-  "environment": "sandbox",
 
   "clientSecret": "",
 
-  "authBaseUrl": "",
-  "gatewayBaseUrl": "",
-  "endpoints": {
-    "user": "",
-    "discovery": "",
-    "cart": "",
-    "order": ""
-  },
+  "gatewayUrl": "https://consumer-mcp.ifood.com.br/marketplace",
+  "authBaseUrl": "https://id.ifood.com.br",
+  "redirectUri": "http://localhost:8765/callback",
 
   "scopes": "openid profile email phone address user:read user:write discovery:read cart:read cart:write order:read order:track",
 
+  "sendResource": true,
   "callTimeoutMs": 120000,
   "discoveryTimeoutMs": 20000
 }

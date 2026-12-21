@@ -1,14 +1,20 @@
-// Autenticação OAuth 2.1 do iFood para clientes públicos (agentes/CLI).
+// Autenticação OAuth 2.1 do iFood para o plugin Orca.
 //
-// Usa o fluxo "Pending Action" (RFC 8628 — OAuth 2.1 + Device Authorization Grant),
-// recomendado pela documentação do iFood MCP para agentes e ferramentas de linha
-// de comando: o usuário aprova no celular, o agente nunca vê credenciais.
+// Fluxo real do servidor de autorização (https://id.ifood.com.br, verificado via
+// /.well-known/openid-configuration): authorization_code + PKCE (S256) com refresh_token.
+// NÃO existe device flow nem dynamic client registration nesse servidor.
 //
-// Endpoints (configuráveis em config.mjs):
-//   POST {authBaseUrl}/device  → solicita o device code
-//   POST {authBaseUrl}/token   → polls/troca o token; também faz refresh
-//   POST {authBaseUrl}/revoke  → revoga o token (logout)
+// Como funciona aqui:
+//   1. O plugin sobe um servidor HTTP local em redirectUri (padrão http://localhost:8765/callback).
+//      Essa URI precisa estar cadastrada no agente, no portal do desenvolvedor iFood MCP.
+//   2. Abre o navegador do usuário em /authorize com code_challenge (PKCE) e state.
+//   3. O usuário entra com a conta iFood e aprova; o iFood redireciona ao callback local.
+//   4. O plugin troca o code por tokens (com o code_verifier) e salva em tokens.json (0600).
+//
+// O login precisa acontecer no navegador do MESMO computador onde o Orca roda, porque o
+// callback é um localhost.
 
+import { createServer } from 'node:http'
 import {
   readFileSync,
   writeFileSync,
@@ -19,10 +25,13 @@ import {
   renameSync,
 } from 'node:fs'
 import { dirname } from 'node:path'
+import { randomBytes, createHash } from 'node:crypto'
+import { spawn } from 'node:child_process'
 
-const DEVICE_GRANT_TYPE = 'urn:ietf:params:oauth:grant-type:device_code'
 /** Renova o access token com esta antecedência da expiração. */
 const REFRESH_BUFFER_MS = 5 * 60 * 1000
+/** Tempo máximo aguardando o callback do navegador. */
+const CALLBACK_TIMEOUT_MS = 10 * 60 * 1000
 
 export class AuthRequiredError extends Error {
   constructor(message) {
@@ -33,6 +42,26 @@ export class AuthRequiredError extends Error {
 }
 
 export const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
+
+// ---------------------------------------------------------------------------
+// PKCE (RFC 7636) + state
+// ---------------------------------------------------------------------------
+
+function base64url(buffer) {
+  return buffer.toString('base64').replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '')
+}
+
+export function createPkce() {
+  const verifier = base64url(randomBytes(32))
+  const challenge = base64url(createHash('sha256').update(verifier).digest())
+  return { verifier, challenge }
+}
+
+const randomState = () => base64url(randomBytes(16))
+
+// ---------------------------------------------------------------------------
+// HTTP helpers
+// ---------------------------------------------------------------------------
 
 async function postForm(url, params, { timeoutMs = 30_000 } = {}) {
   let res
@@ -54,7 +83,7 @@ async function postForm(url, params, { timeoutMs = 30_000 } = {}) {
   try {
     json = text ? JSON.parse(text) : null
   } catch {
-    // resposta não-JSON (ex.: redirect da edge); mantemos o texto para a mensagem de erro
+    // resposta não-JSON; mantemos o texto para a mensagem de erro
   }
   return { status: res.status, ok: res.ok, json, text }
 }
@@ -68,10 +97,42 @@ function errorDetail({ json, text, status }) {
   )
 }
 
+function tokensFromJson(json, cfg) {
+  return {
+    accessToken: json.access_token,
+    refreshToken: json.refresh_token ?? null,
+    expiresAt: Date.now() + (json.expires_in ?? 3600) * 1000,
+    tokenType: json.token_type ?? 'Bearer',
+    scope: json.scope ?? cfg.scopes,
+    obtainedAt: Date.now(),
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Login interativo (authorization code + PKCE + callback localhost)
+// ---------------------------------------------------------------------------
+
+const CALLBACK_HTML = `<!doctype html>
+<html lang="pt-BR"><head><meta charset="utf-8"><title>iFood — login concluído</title></head>
+<body style="font-family:system-ui,sans-serif;display:grid;place-items:center;height:100vh;margin:0;background:#f7f7f7">
+<div style="text-align:center;max-width:420px;padding:24px">
+<div style="font-size:48px">🍕</div>
+<h1 style="font-size:20px;margin:12px 0 4px">Login no iFood concluído!</h1>
+<p style="color:#555">Você já pode fechar esta janela e voltar ao Orca.</p>
+</div></body></html>`
+
 /**
- * Solicita um device code (Pending Action). Retorna os dados para exibir ao usuário.
+ * Inicia o login interativo. Abre o navegador, sobe o servidor de callback e aguarda.
+ *
+ * @param {object} cfg configuração efetiva
+ * @param {object} [options]
+ * @param {number} [options.timeoutMs] tempo máximo aguardando o callback
+ * @param {boolean} [options.openBrowser=true] abre o navegador do usuário
+ * @param {(url: string) => void} [options.onUrl] chamado com a URL de autorização assim
+ *        que o callback local estiver pronto (antes de abrir o navegador)
+ * @returns {Promise<{authorizeUrl: string, tokens: object}>}
  */
-export async function requestDeviceCode(cfg, { timeoutMs = 30_000 } = {}) {
+export async function interactiveLogin(cfg, options = {}) {
   if (!cfg.clientId) {
     throw new Error(
       'clientId não configurado. Crie um agente no portal do desenvolvedor iFood MCP e ' +
@@ -79,80 +140,140 @@ export async function requestDeviceCode(cfg, { timeoutMs = 30_000 } = {}) {
         'O README tem o passo a passo.'
     )
   }
-  const params = { client_id: cfg.clientId, scope: cfg.scopes }
-  if (cfg.clientSecret) params.client_secret = cfg.clientSecret
 
-  const result = await postForm(`${cfg.authBaseUrl}/device`, params, { timeoutMs })
-  if (!result.ok || !result.json?.device_code) {
-    throw new Error(
-      `Falha ao iniciar o login iFood (${errorDetail(result)}). ` +
-        'Verifique clientId, ambiente e se o agente está habilitado no portal do iFood.'
-    )
+  let redirect
+  try {
+    redirect = new URL(cfg.redirectUri)
+  } catch {
+    throw new Error(`redirectUri inválida: ${cfg.redirectUri}`)
   }
-  const json = result.json
-  return {
-    deviceCode: json.device_code,
-    userCode: json.user_code ?? '',
-    verificationUri:
-      json.verification_uri_complete ||
-      json.verification_uri ||
-      `${cfg.authBaseUrl}/device`,
-    interval: Math.max(1, json.interval ?? 5),
-    expiresAt: Date.now() + (json.expires_in ?? 1800) * 1000,
+  if (!['http:', 'https:'].includes(redirect.protocol)) {
+    throw new Error(`redirectUri precisa ser http(s): ${cfg.redirectUri}`)
   }
-}
 
-/**
- * Faz polling do token até o usuário aprovar, o código expirar ou `timeoutMs` estourar.
- * Retorna o par de tokens, ou `null` se ainda estiver pendente no timeout (o chamador
- * pode continuar o polling em background).
- */
-export async function pollDeviceToken(cfg, device, { timeoutMs, onTick } = {}) {
-  let interval = device.interval
-  const deadline = Math.min(
-    device.expiresAt,
-    timeoutMs ? Date.now() + timeoutMs : Number.POSITIVE_INFINITY
-  )
+  const state = randomState()
+  const { verifier, challenge } = createPkce()
 
-  for (;;) {
-    const params = {
-      grant_type: DEVICE_GRANT_TYPE,
-      client_id: cfg.clientId,
-      device_code: device.deviceCode,
-    }
-    if (cfg.clientSecret) params.client_secret = cfg.clientSecret
+  const authorizeUrl = new URL(`${cfg.authBaseUrl}/authorize`)
+  authorizeUrl.searchParams.set('response_type', 'code')
+  authorizeUrl.searchParams.set('client_id', cfg.clientId)
+  authorizeUrl.searchParams.set('redirect_uri', cfg.redirectUri)
+  authorizeUrl.searchParams.set('scope', cfg.scopes)
+  authorizeUrl.searchParams.set('state', state)
+  authorizeUrl.searchParams.set('code_challenge', challenge)
+  authorizeUrl.searchParams.set('code_challenge_method', 'S256')
+  if (cfg.sendResource) authorizeUrl.searchParams.set('resource', cfg.gatewayUrl)
 
-    const result = await postForm(`${cfg.authBaseUrl}/token`, params)
-    if (result.ok && result.json?.access_token) {
-      const json = result.json
-      return {
-        accessToken: json.access_token,
-        refreshToken: json.refresh_token ?? null,
-        expiresAt: Date.now() + (json.expires_in ?? 3600) * 1000,
-        tokenType: json.token_type ?? 'Bearer',
-        scope: json.scope ?? cfg.scopes,
-        obtainedAt: Date.now(),
+  const timeoutMs = options.timeoutMs ?? CALLBACK_TIMEOUT_MS
+  const openBrowser = options.openBrowser !== false && process.env.IFOOD_NO_BROWSER !== '1'
+
+  const callbackResult = await new Promise((resolve, reject) => {
+    const server = createServer((req, res) => {
+      const url = new URL(req.url, `http://${req.headers.host}`)
+      if (url.pathname !== redirect.pathname) {
+        res.writeHead(404, { 'content-type': 'text/plain; charset=utf-8' })
+        res.end('Não encontrado')
+        return
+      }
+      const code = url.searchParams.get('code')
+      const returnedState = url.searchParams.get('state')
+      const oauthError = url.searchParams.get('error')
+
+      if (oauthError) {
+        res.writeHead(400, { 'content-type': 'text/html; charset=utf-8' })
+        res.end('<h2>Não foi possível concluir o login no iFood</h2><p>' + oauthError + '</p>')
+        cleanup()
+        reject(new Error(`O iFood recusou o login: ${oauthError}`))
+        return
+      }
+      if (!code || returnedState !== state) {
+        res.writeHead(400, { 'content-type': 'text/html; charset=utf-8' })
+        res.end('<h2>Callback inválido</h2><p>Código ausente ou state não confere.</p>')
+        cleanup()
+        reject(new Error('Callback de login inválido (código ausente ou state não confere).'))
+        return
+      }
+
+      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' })
+      res.end(CALLBACK_HTML)
+      cleanup()
+      resolve(code)
+    })
+
+    const cleanup = () => {
+      clearTimeout(timer)
+      try {
+        server.close()
+      } catch {
+        // já encerrado
       }
     }
 
-    const error = result.json?.error ?? ''
-    if (error === 'authorization_pending') {
-      onTick?.({ status: 'pending' })
-    } else if (error === 'slow_down') {
-      interval += 5
-      onTick?.({ status: 'slow_down', interval })
-    } else if (error === 'expired_token' || error === 'device_code_expired') {
-      throw new Error('O código de login do iFood expirou. Rode ifood_connect novamente.')
-    } else if (error === 'access_denied') {
-      throw new Error('O login foi negado no dispositivo do usuário.')
-    } else {
-      throw new Error(`Erro no login iFood: ${errorDetail(result)}`)
-    }
+    const timer = setTimeout(() => {
+      cleanup()
+      reject(new Error('Tempo esgotado aguardando o login no navegador.'))
+    }, timeoutMs)
+    timer.unref?.()
 
-    if (Date.now() >= deadline) return null
-    await sleep(interval * 1000)
+    server.on('error', (error) => {
+      cleanup()
+      if (error.code === 'EADDRINUSE') {
+        reject(
+          new Error(
+            `A porta de ${redirect.port || (redirect.protocol === 'https:' ? 443 : 80)} está em uso. ` +
+              `Libere-a ou configure outra redirectUri (que precisa estar cadastrada no portal iFood).`
+          )
+        )
+      } else {
+        reject(new Error(`Erro no servidor de callback: ${error.message}`))
+      }
+    })
+
+    server.listen(Number(redirect.port || (redirect.protocol === 'https:' ? 443 : 80)), redirect.hostname, () => {
+      options.onUrl?.(authorizeUrl.toString())
+      if (openBrowser) openInBrowser(authorizeUrl.toString())
+    })
+  })
+
+  // Troca o code pelos tokens (com o code_verifier — PKCE)
+  const params = {
+    grant_type: 'authorization_code',
+    code: callbackResult,
+    code_verifier: verifier,
+    redirect_uri: cfg.redirectUri,
+    client_id: cfg.clientId,
+  }
+  if (cfg.clientSecret) params.client_secret = cfg.clientSecret
+  if (cfg.sendResource) params.resource = cfg.gatewayUrl
+
+  const result = await postForm(`${cfg.authBaseUrl}/token`, params)
+  if (!result.ok || !result.json?.access_token) {
+    throw new Error(
+      `Falha ao trocar o código por tokens: ${errorDetail(result)}. ` +
+        'Confira clientId, clientSecret e a redirectUri cadastrada no portal.'
+    )
+  }
+  return { authorizeUrl: authorizeUrl.toString(), tokens: tokensFromJson(result.json, cfg) }
+}
+
+function openInBrowser(url) {
+  const command =
+    process.platform === 'darwin' ? 'open' : process.platform === 'win32' ? 'cmd' : 'xdg-open'
+  const args = process.platform === 'win32' ? ['/c', 'start', '', url] : [url]
+  try {
+    const child = spawn(command, args, { stdio: 'ignore', detached: true })
+    child.on('error', () => {
+      // sem navegador disponível; a URL já foi impressa/devolvida ao chamador
+    })
+    child.unref()
+  } catch {
+    // ignore
   }
 }
+
+// ---------------------------------------------------------------------------
+// Persistência de tokens
+// ---------------------------------------------------------------------------
 
 function saveTokensFile(tokensPath, tokens) {
   mkdirSync(dirname(tokensPath), { recursive: true })
@@ -176,10 +297,10 @@ function loadTokensFile(tokensPath) {
   }
 }
 
-/**
- * Gerencia o ciclo de vida dos tokens: carga, refresh automático (com mutex para
- * evitar refresh duplo em chamadas concorrentes) e revogação.
- */
+// ---------------------------------------------------------------------------
+// TokenManager: carga, refresh automático (mutex) e revogação
+// ---------------------------------------------------------------------------
+
 export class TokenManager {
   constructor(cfg) {
     this.cfg = cfg
@@ -236,6 +357,7 @@ export class TokenManager {
       client_id: this.cfg.clientId,
       refresh_token: current.refreshToken,
     }
+    if (this.cfg.sendResource !== false) params.resource = this.cfg.gatewayUrl
     if (this.cfg.clientSecret) params.client_secret = this.cfg.clientSecret
 
     const result = await postForm(`${this.cfg.authBaseUrl}/token`, params)
@@ -247,16 +369,7 @@ export class TokenManager {
           'Conecte-se novamente com a ferramenta ifood_connect.'
       )
     }
-    const json = result.json
-    this.set({
-      accessToken: json.access_token,
-      // o iFood pode rotacionar o refresh token; mantemos o anterior se não vier novo
-      refreshToken: json.refresh_token ?? current.refreshToken,
-      expiresAt: Date.now() + (json.expires_in ?? 3600) * 1000,
-      tokenType: json.token_type ?? 'Bearer',
-      scope: json.scope ?? current.scope ?? this.cfg.scopes,
-      obtainedAt: Date.now(),
-    })
+    this.set(tokensFromJson(result.json, this.cfg))
   }
 
   /**
@@ -266,8 +379,8 @@ export class TokenManager {
   async accessToken({ forceRefresh = false } = {}) {
     if (!this.tokens?.accessToken) {
       throw new AuthRequiredError(
-        'Você ainda não conectou sua conta iFood. Use a ferramenta ifood_connect: ela gera ' +
-          'um código para o usuário aprovar no celular (ou rode orca-ifood-login no terminal).'
+        'Você ainda não conectou sua conta iFood. Use a ferramenta ifood_connect: ela abre o ' +
+          'navegador para você entrar com sua conta iFood (ou rode orca-ifood-login no terminal).'
       )
     }
     if (!forceRefresh && !this.isExpired()) return this.tokens.accessToken

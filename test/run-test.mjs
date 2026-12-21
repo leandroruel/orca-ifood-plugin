@@ -1,14 +1,15 @@
 // Teste ponta-a-ponta do servidor MCP do plugin iFood.
 //
-// Sobe o fake-iFood (auth + gateway MCP), inicia server/ifood-mcp.mjs com config
-// temporário apontando para ele, e exercita o fluxo completo:
+// Sobe o fake-iFood (autorização OAuth + gateway MCP único), inicia server/ifood-mcp.mjs
+// com config temporário apontando para ele, e exercita o fluxo completo:
 //   initialize → tools/list → chamada sem login (erro de auth) → ifood_connect
-//   (device flow com aprovação simulada) → descoberta das ferramentas remotas
-//   → tools/call roteado → refresh automático de token → ifood_disconnect.
+//   (authorization code + PKCE; o harness faz o papel do navegador) → descoberta das
+//   ferramentas → tools/call → refresh automático de token → ifood_disconnect → CLI.
 //
 // Rode com: npm test
 
 import { spawn } from 'node:child_process'
+import { createServer } from 'node:http'
 import { mkdtempSync, readFileSync, writeFileSync, statSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, dirname } from 'node:path'
@@ -30,6 +31,17 @@ function check(name, condition, detail = '') {
     failed++
     console.error(`  ✘ ${name}${detail ? ` — ${detail}` : ''}`)
   }
+}
+
+function getFreePort() {
+  return new Promise((resolve, reject) => {
+    const srv = createServer()
+    srv.on('error', reject)
+    srv.listen(0, '127.0.0.1', () => {
+      const { port } = srv.address()
+      srv.close(() => resolve(port))
+    })
+  })
 }
 
 /** Sobe uma instância do servidor MCP e devolve um driver JSON-RPC sobre o stdio dela. */
@@ -71,7 +83,7 @@ function spawnServer(env) {
     }
   })
 
-  function request(method, params, timeoutMs = 20_000) {
+  function request(method, params, timeoutMs = 25_000) {
     const id = nextId++
     const promise = new Promise((resolve, reject) => {
       pending.set(id, { resolve, reject })
@@ -98,7 +110,7 @@ function spawnServer(env) {
       if (found) return found
       if (Date.now() >= deadline) return null
       await new Promise((resolve) => {
-        const timer = setTimeout(resolve, 250)
+        const timer = setTimeout(resolve, 100)
         notificationWaiters.push(() => {
           clearTimeout(timer)
           resolve()
@@ -123,8 +135,31 @@ const textOf = (result) =>
     .map((c) => c.text)
     .join('\n')
 
+/** Faz o papel do navegador: segue o /authorize até o callback local do plugin. */
+async function simulateBrowser(authorizeUrl) {
+  const authorizeRes = await fetch(authorizeUrl, { redirect: 'manual' })
+  if (authorizeRes.status !== 302) {
+    throw new Error(`/authorize esperava 302, veio ${authorizeRes.status}`)
+  }
+  const location = authorizeRes.headers.get('location')
+  const callbackRes = await fetch(location, { redirect: 'manual' })
+  return callbackRes.status
+}
+
+/** Espera até `predicate` ser verdadeiro (ou o timeout estourar). */
+async function waitFor(predicate, timeoutMs = 6_000, intervalMs = 100) {
+  const deadline = Date.now() + timeoutMs
+  for (;;) {
+    const value = await predicate()
+    if (value) return value
+    if (Date.now() >= deadline) return null
+    await new Promise((r) => setTimeout(r, intervalMs))
+  }
+}
+
 async function main() {
   const fake = await startFakeIfood()
+  const callbackPort = await getFreePort()
   const dir = mkdtempSync(join(tmpdir(), 'orca-ifood-test-'))
   const configPath = join(dir, 'config.json')
   const tokensPath = join(dir, 'tokens.json')
@@ -134,9 +169,10 @@ async function main() {
     ...process.env,
     IFOOD_MCP_CONFIG: configPath,
     IFOOD_MCP_TOKENS: tokensPath,
-    IFOOD_ENVIRONMENT: 'sandbox',
+    IFOOD_GATEWAY_URL: `${fake.baseUrl}/marketplace`,
     IFOOD_AUTH_BASE_URL: fake.baseUrl,
-    IFOOD_GATEWAY_BASE_URL: fake.baseUrl,
+    IFOOD_REDIRECT_URI: `http://127.0.0.1:${callbackPort}/callback`,
+    IFOOD_NO_BROWSER: '1',
   }
 
   let conn = spawnServer(env)
@@ -172,13 +208,29 @@ async function main() {
     const status1 = JSON.parse(textOf(await request('tools/call', { name: 'ifood_status', arguments: {} })))
     check('connected=false', status1.connected === false)
     check('clientId visível', status1.clientId === 'test-client')
+    check('gatewayUrl visível', status1.gatewayUrl === `${fake.baseUrl}/marketplace`)
 
-    console.log('\n5) ifood_connect (device flow com aprovação simulada)')
-    const connectStarted = Date.now()
-    const connect = await request('tools/call', { name: 'ifood_connect', arguments: {} }, 30_000)
-    check('conectou em uma chamada', textOf(connect).includes('Conectado ao iFood'), textOf(connect).slice(0, 160))
-    check('demorou o esperado (~1s de polling)', Date.now() - connectStarted >= 900)
-    check('device_polls no fake >= 2', fake.state.devicePolls >= 2, `polls=${fake.state.devicePolls}`)
+    console.log('\n5) ifood_connect (authorization code + PKCE; harness simula o navegador)')
+    // Dispara o connect sem aguardar; ele fica esperando o callback.
+    const connectPromise = request('tools/call', { name: 'ifood_connect', arguments: {} }, 30_000)
+    await new Promise((r) => setTimeout(r, 300))
+
+    // O plugin deve expor a URL de autorização via ifood_status.
+    const pendingStatus = await waitFor(async () => {
+      const st = JSON.parse(
+        textOf(await request('tools/call', { name: 'ifood_status', arguments: {} }))
+      )
+      return st.pendingLogin?.url ? st : null
+    })
+    check('ifood_connect ficou pendente com URL', pendingStatus !== null)
+
+    // Harness faz o papel do navegador: /authorize → 302 → callback local do plugin.
+    const callbackStatus = await simulateBrowser(pendingStatus.pendingLogin.url)
+    check('callback local respondeu 200', callbackStatus === 200, `status=${callbackStatus}`)
+
+    const connect = await connectPromise
+    check('conectou após o callback', textOf(connect).includes('Conectado ao iFood'), textOf(connect).slice(0, 160))
+    check('fake emitiu 1 authorize', fake.state.authorizeCount === 1, `authorize=${fake.state.authorizeCount}`)
 
     const tokenStat = statSync(tokensPath)
     check('tokens.json com permissão 0600', (tokenStat.mode & 0o777) === 0o600, (tokenStat.mode & 0o777).toString(8))
@@ -192,14 +244,14 @@ async function main() {
     check('todas as 6 ferramentas fake descobertas', expectedRemote.every((n) => names2.includes(n)), names2.join(','))
     check('total = 3 meta + 6 remotas', names2.length === 9, `got ${names2.length}`)
 
-    console.log('\n7) tools/call roteado para o domínio certo (SSE e JSON)')
-    const viaSse = await request('tools/call', { name: 'searchOffers', arguments: { query: 'pizza' } })
-    const ssePayload = JSON.parse(textOf(viaSse))
-    check('searchOffers ok via SSE', ssePayload.ok === true && ssePayload.domain === 'discovery')
-    const viaJson = await request('tools/call', { name: 'createCart', arguments: { merchantId: 'm-1', addressId: 'a-1' } })
-    const jsonPayload = JSON.parse(textOf(viaJson))
-    check('createCart ok via JSON', jsonPayload.ok === true && jsonPayload.domain === 'cart')
-    check('argumentos repassados', jsonPayload.args?.merchantId === 'm-1')
+    console.log('\n7) tools/call roteado ao gateway (SSE na descoberta, JSON na chamada)')
+    const viaSearch = await request('tools/call', { name: 'searchOffers', arguments: { query: 'pizza' } })
+    const searchPayload = JSON.parse(textOf(viaSearch))
+    check('searchOffers ok', searchPayload.ok === true && searchPayload.name === 'searchOffers')
+    const viaCart = await request('tools/call', { name: 'createCart', arguments: { merchantId: 'm-1', addressId: 'a-1' } })
+    const cartPayload = JSON.parse(textOf(viaCart))
+    check('createCart ok', cartPayload.ok === true && cartPayload.name === 'createCart')
+    check('argumentos repassados', cartPayload.args?.merchantId === 'm-1')
     check('chamadas chegam ao gateway fake', fake.state.calls.length >= 2, `calls=${fake.state.calls.length}`)
 
     console.log('\n8) refresh automático com token expirado (reinicia o servidor relendo o disco)')
@@ -214,7 +266,7 @@ async function main() {
     // faz refresh antes de usar.
     const afterRefresh = await conn.request('tools/call', { name: 'trackOrder', arguments: { orderId: 'o-1' } })
     const refreshPayload = JSON.parse(textOf(afterRefresh))
-    check('chamada funcionou após refresh', refreshPayload.ok === true && refreshPayload.domain === 'order')
+    check('chamada funcionou após refresh', refreshPayload.ok === true && refreshPayload.name === 'trackOrder')
     check('fake recebeu refresh_token grant', fake.state.refreshCount > refreshesBefore, `refreshes=${fake.state.refreshCount - refreshesBefore}`)
     const rotated = JSON.parse(readFileSync(tokensPath, 'utf8'))
     check('refresh token rotacionado no disco', rotated.refreshToken === 'rt-2', rotated.refreshToken)
@@ -246,13 +298,24 @@ async function main() {
 
     console.log('\n10b) CLI: login completo e logout')
     const cliLogin = await new Promise((resolve) => {
-      const child = spawn(process.execPath, [LOGIN_CLI], { env })
+      const child = spawn(process.execPath, [LOGIN_CLI, '--no-browser'], { env })
       let out = ''
-      child.stdout.on('data', (c) => (out += c))
+      let urlFound = null
+      child.stdout.on('data', (c) => {
+        out += c
+        if (!urlFound) {
+          const match = out.match(/http:\/\/127\.0\.0\.1:\d+\/authorize[^\s]*/)
+          if (match) {
+            urlFound = match[0]
+            // harness faz o papel do navegador
+            simulateBrowser(urlFound).catch(() => {})
+          }
+        }
+      })
       child.on('exit', (code) => resolve({ code, out }))
     })
     check('CLI login sai com código 0', cliLogin.code === 0, cliLogin.out.slice(-200))
-    check('CLI imprime link de verificação', cliLogin.out.includes('http'), cliLogin.out.slice(0, 120))
+    check('CLI imprime URL de autorização', cliLogin.out.includes('/authorize'), cliLogin.out.slice(0, 160))
     check('CLI salva tokens', (() => { try { statSync(tokensPath); return true } catch { return false } })())
     const cliLogout = await new Promise((resolve) => {
       const child = spawn(process.execPath, [LOGIN_CLI, '--logout'], { env })

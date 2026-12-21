@@ -1,13 +1,21 @@
 // Configuração do plugin iFood para o Orca.
 //
-// Precedência: variáveis de ambiente > arquivo de configuração > padrões por ambiente.
+// Precedência: variáveis de ambiente > arquivo de configuração > padrões.
 //
 // Arquivo padrão: ~/.config/orca-ifood-mcp/config.json  (Windows: %APPDATA%\orca-ifood-mcp\config.json)
 // Tokens:         ~/.config/orca-ifood-mcp/tokens.json  (permissão 0600)
 //
-// Os valores de URL são todos configuráveis porque a documentação pública do iFood
-// diverge entre `*.ifood.com` e `*.ifood.com.br`; usamos como padrão os domínios
-// `.com.br`, que resolvem publicamente hoje.
+// Endpoints reais verificados em produção (descoberta OAuth RFC 9728/8414):
+//   Gateway MCP (único, reúne os 4 domínios): https://consumer-mcp.ifood.com.br/marketplace
+//   Metadata do recurso:  https://consumer-mcp.ifood.com.br/.well-known/oauth-protected-resource/marketplace
+//   Authorization server: https://id.ifood.com.br  (issuer https://id.ifood.com.br/3p)
+//     /authorize  /token  /revoke  /introspect  /userinfo
+//   Grant suportado: authorization_code + PKCE (S256) e refresh_token.
+//   Sem device flow e sem dynamic client registration.
+//
+// Observação: a documentação pública do iFood (llms.txt do portal de desenvolvedores) descreve
+// outros endpoints (auth.ifood.com.br, api-mcp.ifood.com/v3/*, device flow) que não existem
+// ou não resolvem. Por isso TUDO aqui é configurável.
 
 import { readFileSync, existsSync } from 'node:fs'
 import { join } from 'node:path'
@@ -15,23 +23,21 @@ import { homedir } from 'node:os'
 
 export const VERSION = '0.1.0'
 
-/** Os quatro MCPs do iFood atrás do gateway agêntico. */
-export const DOMAINS = ['user', 'discovery', 'cart', 'order']
-
-export const ENVIRONMENTS = {
-  sandbox: {
-    authBaseUrl: 'https://dev-auth.ifood.com.br',
-    gatewayBaseUrl: 'https://dev-api-mcp.ifood.com.br',
-  },
-  production: {
-    authBaseUrl: 'https://auth.ifood.com.br',
-    gatewayBaseUrl: 'https://api-mcp.ifood.com.br',
-  },
+export const DEFAULTS = {
+  gatewayUrl: 'https://consumer-mcp.ifood.com.br/marketplace',
+  authBaseUrl: 'https://id.ifood.com.br',
+  /**
+   * URI de redirect do login. Precisa ser EXATAMENTE uma das redirect URIs cadastradas
+   * no seu agente no portal do desenvolvedor iFood MCP.
+   */
+  redirectUri: 'http://localhost:8765/callback',
+  scopes:
+    'openid profile email phone address user:read user:write discovery:read cart:read cart:write order:read order:track',
+  callTimeoutMs: 120_000,
+  discoveryTimeoutMs: 20_000,
+  /** RFC 8707: envia o parâmetro `resource` nas requisições OAuth. */
+  sendResource: true,
 }
-
-/** Scopes mínimos para o fluxo completo: perfil, endereços, busca, carrinho e pedidos. */
-export const DEFAULT_SCOPES =
-  'openid profile email phone address user:read user:write discovery:read cart:read cart:write order:read order:track'
 
 export function configDir() {
   const base =
@@ -68,54 +74,38 @@ export function loadConfig(overrides = {}) {
     }
   }
 
-  const environment =
-    overrides.environment || process.env.IFOOD_ENVIRONMENT || file.environment || 'sandbox'
-  const preset = ENVIRONMENTS[environment] ?? ENVIRONMENTS.sandbox
-
-  const authBaseUrl = trimEnd(
-    overrides.authBaseUrl ||
-      process.env.IFOOD_AUTH_BASE_URL ||
-      file.authBaseUrl ||
-      preset.authBaseUrl
+  const gatewayUrl = trimEnd(
+    overrides.gatewayUrl || process.env.IFOOD_GATEWAY_URL || file.gatewayUrl || DEFAULTS.gatewayUrl
   )
-  const gatewayBaseUrl = trimEnd(
-    overrides.gatewayBaseUrl ||
-      process.env.IFOOD_GATEWAY_BASE_URL ||
-      file.gatewayBaseUrl ||
-      preset.gatewayBaseUrl
-  )
-
-  const endpoints = {}
-  for (const domain of DOMAINS) {
-    const envKey = `IFOOD_ENDPOINT_${domain.toUpperCase()}`
-    endpoints[domain] =
-      overrides.endpoints?.[domain] ||
-      process.env[envKey] ||
-      file.endpoints?.[domain] ||
-      `${gatewayBaseUrl}/v3/${domain}`
-  }
 
   return {
     configPath,
     tokensPath:
       overrides.tokensPath || process.env.IFOOD_MCP_TOKENS || join(configDir(), 'tokens.json'),
-    environment,
-    authBaseUrl,
-    gatewayBaseUrl,
-    endpoints,
+    gatewayUrl,
+    authBaseUrl: trimEnd(
+      overrides.authBaseUrl || process.env.IFOOD_AUTH_BASE_URL || file.authBaseUrl || DEFAULTS.authBaseUrl
+    ),
+    redirectUri:
+      overrides.redirectUri || process.env.IFOOD_REDIRECT_URI || file.redirectUri || DEFAULTS.redirectUri,
     clientId: overrides.clientId || process.env.IFOOD_CLIENT_ID || file.clientId || '',
     clientSecret:
       overrides.clientSecret || process.env.IFOOD_CLIENT_SECRET || file.clientSecret || '',
-    scopes: overrides.scopes || process.env.IFOOD_SCOPES || file.scopes || DEFAULT_SCOPES,
+    scopes: overrides.scopes || process.env.IFOOD_SCOPES || file.scopes || DEFAULTS.scopes,
     callTimeoutMs: toInt(
       overrides.callTimeoutMs ?? process.env.IFOOD_CALL_TIMEOUT_MS ?? file.callTimeoutMs,
-      120_000
+      DEFAULTS.callTimeoutMs
     ),
     discoveryTimeoutMs: toInt(
       overrides.discoveryTimeoutMs ??
         process.env.IFOOD_DISCOVERY_TIMEOUT_MS ??
         file.discoveryTimeoutMs,
-      20_000
+      DEFAULTS.discoveryTimeoutMs
     ),
+    sendResource:
+      overrides.sendResource ??
+      (process.env.IFOOD_SEND_RESOURCE ? process.env.IFOOD_SEND_RESOURCE !== '0' : undefined) ??
+      file.sendResource ??
+      DEFAULTS.sendResource,
   }
 }

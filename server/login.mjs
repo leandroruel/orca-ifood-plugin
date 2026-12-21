@@ -2,22 +2,24 @@
 // CLI de login do iFood para o plugin Orca (opcional — o agente também consegue
 // conectar via ferramenta ifood_connect).
 //
-//   orca-ifood-login                 inicia o login (Pending Action: aprova no celular)
+//   orca-ifood-login                 inicia o login (navegador abre; você entra na conta iFood)
 //   orca-ifood-login --status        mostra o estado da conexão
 //   orca-ifood-login --logout        revoga os tokens e apaga o armazenamento local
 //
 // Opções:
 //   --client-id <id>          clientId do agente (portal do desenvolvedor iFood MCP)
-//   --environment <env>       sandbox (padrão) ou production
-//   --auth-url <url>          base do servidor de autenticação
-//   --gateway-url <url>       base do gateway MCP
+//   --client-secret <segredo> client secret (só para clientes confidenciais)
+//   --auth-url <url>          base do servidor de autenticação (padrão https://id.ifood.com.br)
+//   --gateway-url <url>       URL do gateway MCP do iFood
+//   --redirect-uri <uri>      URI de callback (precisa estar cadastrada no portal iFood)
 //   --config <path>           caminho do config.json
-//   --scopes <lista>          scopes OAuth (espaço entre aspas)
-//   --open                    abre o link de verificação no navegador (best effort)
+//   --tokens <path>           caminho do tokens.json
+//   --scopes <lista>          scopes OAuth (valor único, sem espaços — entre aspas)
+//   --no-browser              não abre o navegador; só imprime a URL
+//   --help                    esta ajuda
 
-import { spawn } from 'node:child_process'
 import { loadConfig, VERSION } from './config.mjs'
-import { TokenManager, requestDeviceCode, pollDeviceToken } from './auth.mjs'
+import { TokenManager, interactiveLogin } from './auth.mjs'
 
 function parseArgs(argv) {
   const opts = {}
@@ -31,20 +33,23 @@ function parseArgs(argv) {
       case '--logout':
         opts.logout = true
         break
-      case '--open':
-        opts.open = true
+      case '--no-browser':
+        opts.noBrowser = true
         break
       case '--client-id':
         opts.clientId = next()
         break
-      case '--environment':
-        opts.environment = next()
+      case '--client-secret':
+        opts.clientSecret = next()
         break
       case '--auth-url':
         opts.authBaseUrl = next()
         break
       case '--gateway-url':
-        opts.gatewayBaseUrl = next()
+        opts.gatewayUrl = next()
+        break
+      case '--redirect-uri':
+        opts.redirectUri = next()
         break
       case '--config':
         opts.configPath = next()
@@ -68,35 +73,22 @@ function parseArgs(argv) {
 }
 
 function printHelp() {
-  const script = `
-  orca-ifood-login                 inicia o login (aprovação no celular)
+  console.log(`
+  orca-ifood-login                 inicia o login (navegador; você entra na conta iFood)
   orca-ifood-login --status        mostra o estado da conexão
   orca-ifood-login --logout        revoga tokens e limpa o login local
 
 Opções:
   --client-id <id>       clientId do agente iFood MCP
-  --environment <env>    sandbox (padrão) | production
+  --client-secret <s>    client secret (clientes confidenciais)
   --auth-url <url>       base do servidor de autenticação
-  --gateway-url <url>    base do gateway MCP
+  --gateway-url <url>    URL do gateway MCP do iFood
+  --redirect-uri <uri>   URI de callback (cadastrada no portal iFood)
   --config <path>        caminho do config.json
   --tokens <path>        caminho do tokens.json
-  --scopes <lista>       scopes OAuth separados por espaço
-  --open                 abre o link de verificação no navegador
-  --help                 esta ajuda`
-  console.log(script)
-}
-
-function openBrowser(url) {
-  const command =
-    process.platform === 'darwin' ? 'open' : process.platform === 'win32' ? 'cmd' : 'xdg-open'
-  const args = process.platform === 'win32' ? ['/c', 'start', '', url] : [url]
-  try {
-    const child = spawn(command, args, { stdio: 'ignore', detached: true })
-    child.on('error', () => {})
-    child.unref()
-  } catch {
-    // sem navegador disponível; o link já foi impresso
-  }
+  --scopes <lista>       scopes OAuth (um único valor, entre aspas)
+  --no-browser           não abre o navegador; só imprime a URL
+  --help                 esta ajuda`)
 }
 
 async function main() {
@@ -114,17 +106,21 @@ async function main() {
     console.log('Plugin iFood para Orca v' + VERSION)
     console.log(`  config:      ${cfg.configPath}`)
     console.log(`  tokens:      ${cfg.tokensPath}`)
-    console.log(`  ambiente:    ${cfg.environment}`)
+    console.log(`  gateway:     ${cfg.gatewayUrl}`)
     console.log(`  auth:        ${cfg.authBaseUrl}`)
-    console.log(`  gateway:     ${cfg.gatewayBaseUrl}`)
+    console.log(`  redirectUri: ${cfg.redirectUri}`)
     console.log(`  clientId:    ${cfg.clientId || '(não configurado)'}`)
     if (status.connected) {
-      console.log(`  conectado:   sim`)
-      console.log(`  expira em:   ${status.expiresAt ? new Date(status.expiresAt).toLocaleString() : '?'}`)
+      console.log('  conectado:   sim')
+      console.log(
+        `  expira em:   ${status.expiresAt ? new Date(status.expiresAt).toLocaleString() : '?'}`
+      )
       console.log(`  scopes:      ${status.scope ?? '?'}`)
     } else {
       console.log('  conectado:   não')
-      if (status.expiresAt) console.log('  (token local existe mas está expirado; rode o login de novo)')
+      if (status.expiresAt) {
+        console.log('  (token local existe mas está expirado; rode o login de novo)')
+      }
     }
     return
   }
@@ -139,46 +135,31 @@ async function main() {
     return
   }
 
-  // Login (Pending Action)
-  if (!tokens.status().connected) {
-    // segue para o fluxo de device code mesmo com token expirado
-  }
+  // Login interativo (authorization code + PKCE)
+  console.log('Iniciando login no iFood…')
+  console.log(
+    'O navegador vai abrir para você entrar na sua conta iFood. O login precisa acontecer'
+  )
+  console.log('neste mesmo computador (o retorno é um localhost).\n')
 
-  console.log('Solicitando código de acesso no iFood…')
-  const device = await requestDeviceCode(cfg)
-
-  console.log('')
-  console.log('  ┌────────────────────────────────────────────────────────────┐')
-  console.log('   1. Abra no celular (ou em outro dispositivo):')
-  console.log(`      ${device.verificationUri}`)
-  if (device.userCode) {
-    console.log('   2. Se pedir, digite o código:')
-    console.log(`      ${device.userCode}`)
-  }
-  console.log('   3. Entre com sua conta iFood e aprove o acesso.')
-  console.log('  └────────────────────────────────────────────────────────────┘')
-  console.log('')
-  console.log('Aguardando aprovação… (Ctrl+C cancela)')
-
-  if (opts.open) openBrowser(device.verificationUri)
-
-  const result = await pollDeviceToken(cfg, device, {
-    onTick: ({ status }) => {
-      if (status === 'slow_down') process.stdout.write('.')
+  let printedUrl = false
+  const { tokens: newTokens } = await interactiveLogin(cfg, {
+    openBrowser: !opts.noBrowser,
+    onUrl: (url) => {
+      printedUrl = true
+      console.log('Se o navegador não abrir sozinho, acesse:\n')
+      console.log(`  ${url}\n`)
     },
   })
 
-  if (!result) {
-    console.log('\nO tempo esperado acabou, mas o código ainda pode estar válido.')
-    console.log('Rode o comando de novo para tentar mais uma vez.')
-    process.exitCode = 1
-    return
+  if (!printedUrl && opts.noBrowser) {
+    console.log('(nenhuma URL impressa — verifique a configuração)')
   }
 
-  tokens.set(result)
+  tokens.set(newTokens)
   console.log('\nLogin concluído! Tokens salvos em ' + cfg.tokensPath)
-  console.log(`  token válido até: ${new Date(result.expiresAt).toLocaleString()}`)
-  console.log(`  scopes:           ${result.scope}`)
+  console.log(`  token válido até: ${new Date(newTokens.expiresAt).toLocaleString()}`)
+  console.log(`  scopes:           ${newTokens.scope}`)
   console.log('\nAgora é só pedir comida no Orca. 🍕')
 }
 

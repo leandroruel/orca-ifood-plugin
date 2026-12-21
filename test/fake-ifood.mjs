@@ -1,72 +1,63 @@
-// Servidor falso do iFood para testes locais: simula o servidor de autenticação
-// (device flow RFC 8628 + refresh + revoke) e os quatro MCPs do gateway
-// (transporte streamable HTTP, respostas em JSON e em SSE).
+// Servidor falso do iFood para testes locais: simula o servidor de autorização
+// (authorization code + PKCE + refresh + revoke, como o id.ifood.com.br real) e o
+// gateway MCP único (transporte streamable HTTP; tools/list em SSE, tools/call em JSON).
 //
 // Usado por test/run-test.mjs; nunca é iniciado pelo plugin.
 
 import { createServer } from 'node:http'
+import { createHash, randomBytes } from 'node:crypto'
 
-const FAKE_TOOLS = {
-  user: [
-    {
-      name: 'getUser',
-      description: 'Perfil do usuário autenticado (fake).',
-      inputSchema: { type: 'object', properties: {} },
+const FAKE_TOOLS = [
+  {
+    name: 'getUser',
+    description: 'Perfil do usuário autenticado (fake).',
+    inputSchema: { type: 'object', properties: {} },
+  },
+  {
+    name: 'listAddresses',
+    description: 'Endereços salvos do usuário (fake).',
+    inputSchema: { type: 'object', properties: {} },
+  },
+  {
+    name: 'searchOffers',
+    description: 'Busca restaurantes e itens (fake).',
+    inputSchema: { type: 'object', properties: { query: { type: 'string' } } },
+  },
+  {
+    name: 'createCart',
+    description: 'Cria carrinho (fake).',
+    inputSchema: {
+      type: 'object',
+      properties: { merchantId: { type: 'string' }, addressId: { type: 'string' } },
     },
-    {
-      name: 'listAddresses',
-      description: 'Endereços salvos do usuário (fake).',
-      inputSchema: { type: 'object', properties: {} },
+  },
+  {
+    name: 'submitOrder',
+    description: 'Submete pedido (fake).',
+    inputSchema: {
+      type: 'object',
+      properties: { cartId: { type: 'string' }, userConsent: { type: 'boolean' } },
     },
-  ],
-  discovery: [
-    {
-      name: 'searchOffers',
-      description: 'Busca restaurantes e itens (fake).',
-      inputSchema: {
-        type: 'object',
-        properties: { query: { type: 'string' } },
-      },
-    },
-  ],
-  cart: [
-    {
-      name: 'createCart',
-      description: 'Cria carrinho (fake).',
-      inputSchema: {
-        type: 'object',
-        properties: { merchantId: { type: 'string' }, addressId: { type: 'string' } },
-      },
-    },
-    {
-      name: 'submitOrder',
-      description: 'Submete pedido (fake).',
-      inputSchema: {
-        type: 'object',
-        properties: { cartId: { type: 'string' }, userConsent: { type: 'boolean' } },
-      },
-    },
-  ],
-  order: [
-    {
-      name: 'trackOrder',
-      description: 'Acompanha status do pedido (fake).',
-      inputSchema: { type: 'object', properties: { orderId: { type: 'string' } } },
-    },
-  ],
-}
+  },
+  {
+    name: 'trackOrder',
+    description: 'Acompanha status do pedido (fake).',
+    inputSchema: { type: 'object', properties: { orderId: { type: 'string' } } },
+  },
+]
 
-/** Domínios cujo tools/list responde via SSE (exercita o parser SSE do cliente). */
-const SSE_DOMAINS = new Set(['user', 'discovery', 'order'])
+const base64url = (buf) => buf.toString('base64').replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '')
 
 export async function startFakeIfood() {
   const state = {
-    devicePolls: 0,
-    pendingApprovals: 1, // quantos polls devolvem authorization_pending antes de aprovar
     refreshCount: 0,
     revokeCount: 0,
     calls: [],
     tokenSeq: 0,
+    authorizeCount: 0,
+    pkceFailures: 0,
+    /** codes emitidos no /authorize → {challenge, redirectUri} */
+    codes: new Map(),
   }
 
   const sessions = new Set()
@@ -77,30 +68,51 @@ export async function startFakeIfood() {
     for await (const chunk of req) chunks.push(chunk)
     const body = Buffer.concat(chunks).toString('utf8')
 
-    // --- Autenticação -------------------------------------------------------
-    if (url.pathname === '/device' && req.method === 'POST') {
-      const params = new URLSearchParams(body)
-      if (!params.get('client_id')) {
-        return sendJson(res, 400, { error: 'invalid_request', error_description: 'client_id ausente' })
+    // --- Autorização (authorization code + PKCE) ----------------------------
+    if (url.pathname === '/authorize' && req.method === 'GET') {
+      state.authorizeCount++
+      const clientId = url.searchParams.get('client_id')
+      const redirectUri = url.searchParams.get('redirect_uri')
+      const redirectUriRegistered = url.searchParams.get('redirect_uri')
+      const codeChallenge = url.searchParams.get('code_challenge')
+      const codeChallengeMethod = url.searchParams.get('code_challenge_method')
+      const returnedState = url.searchParams.get('state')
+
+      if (!clientId || !redirectUri || !codeChallenge) {
+        return sendJson(res, 400, { error: 'invalid_request' })
       }
-      return sendJson(res, 200, {
-        device_code: 'device-code-1',
-        user_code: 'WQJT-MHTK',
-        verification_uri: `http://${req.headers.host}/device`,
-        interval: 1,
-        expires_in: 120,
-      })
+      if (codeChallengeMethod !== 'S256') {
+        return sendJson(res, 400, { error: 'invalid_request', error_description: 'use PKCE S256' })
+      }
+      const code = `code-${randomBytes(6).toString('hex')}`
+      state.codes.set(code, { challenge: codeChallenge, redirectUri, clientId })
+      const location = new URL(redirectUri)
+      location.searchParams.set('code', code)
+      if (returnedState) location.searchParams.set('state', returnedState)
+      res.statusCode = 302
+      res.setHeader('location', location.toString())
+      return res.end()
     }
 
     if (url.pathname === '/token' && req.method === 'POST') {
       const params = new URLSearchParams(body)
       const grant = params.get('grant_type')
 
-      if (grant === 'urn:ietf:params:oauth:grant-type:device_code') {
-        state.devicePolls++
-        if (state.devicePolls <= state.pendingApprovals) {
-          return sendJson(res, 400, { error: 'authorization_pending' })
+      if (grant === 'authorization_code') {
+        const code = params.get('code')
+        const verifier = params.get('code_verifier')
+        const redirectUri = params.get('redirect_uri')
+        const issued = state.codes.get(code)
+        if (!issued) return sendJson(res, 400, { error: 'invalid_grant', error_description: 'código desconhecido' })
+        if (issued.redirectUri !== redirectUri) {
+          return sendJson(res, 400, { error: 'invalid_grant', error_description: 'redirect_uri não confere' })
         }
+        const hash = base64url(createHash('sha256').update(verifier ?? '').digest())
+        if (hash !== issued.challenge) {
+          state.pkceFailures++
+          return sendJson(res, 400, { error: 'invalid_grant', error_description: 'PKCE não confere' })
+        }
+        state.codes.delete(code)
         state.tokenSeq++
         return sendJson(res, 200, {
           access_token: `at-${state.tokenSeq}`,
@@ -134,14 +146,14 @@ export async function startFakeIfood() {
       return sendJson(res, 200, {})
     }
 
-    // --- Gateway MCP ---------------------------------------------------------
-    const domainMatch = url.pathname.match(/^\/v3\/(user|discovery|cart|order)$/)
-    if (domainMatch) {
-      const domain = domainMatch[1]
-
+    // --- Gateway MCP único (marketplace) ------------------------------------
+    if (url.pathname === '/marketplace') {
       const auth = req.headers.authorization ?? ''
       if (!auth.startsWith('Bearer at-')) {
-        return sendJson(res, 401, { error: 'invalid_token', error_description: 'Bearer ausente ou inválido' })
+        return sendJson(res, 401, {
+          error: 'invalid_token',
+          error_description: 'Bearer ausente ou inválido',
+        })
       }
 
       let message
@@ -151,9 +163,8 @@ export async function startFakeIfood() {
         return sendJson(res, 400, { error: 'invalid_json' })
       }
 
-      // initialize cria a sessão
       if (message.method === 'initialize') {
-        const sessionId = `sess-${domain}-${Date.now()}`
+        const sessionId = `sess-mkt-${Date.now()}`
         sessions.add(sessionId)
         res.setHeader('mcp-session-id', sessionId)
         res.setHeader('content-type', 'application/json')
@@ -165,14 +176,13 @@ export async function startFakeIfood() {
             result: {
               protocolVersion: '2025-06-18',
               capabilities: { tools: { listChanged: false } },
-              serverInfo: { name: `fake-${domain}`, version: '0.0.1' },
+              serverInfo: { name: 'fake-ifood-marketplace', version: '0.0.1' },
             },
           })
         )
         return
       }
 
-      // demais métodos exigem sessão
       if (!req.headers['mcp-session-id'] || !sessions.has(req.headers['mcp-session-id'])) {
         return sendJson(res, 400, { error: 'bad_request', error_description: 'sessão ausente' })
       }
@@ -183,26 +193,22 @@ export async function startFakeIfood() {
       }
 
       if (message.method === 'tools/list') {
-        const tools = FAKE_TOOLS[domain]
-        if (SSE_DOMAINS.has(domain)) {
-          res.statusCode = 200
-          res.setHeader('content-type', 'text/event-stream')
-          res.setHeader('cache-control', 'no-cache')
-          res.write(`event: message\ndata: ${JSON.stringify({ jsonrpc: '2.0', id: message.id, result: { tools } })}\n\n`)
-          return res.end()
-        }
-        return sendJson(res, 200, { jsonrpc: '2.0', id: message.id, result: { tools } })
+        // responde via SSE para exercitar o parser SSE do cliente
+        res.statusCode = 200
+        res.setHeader('content-type', 'text/event-stream')
+        res.setHeader('cache-control', 'no-cache')
+        res.write(
+          `event: message\ndata: ${JSON.stringify({ jsonrpc: '2.0', id: message.id, result: { tools: FAKE_TOOLS } })}\n\n`
+        )
+        return res.end()
       }
 
       if (message.method === 'tools/call') {
         const { name, arguments: args } = message.params ?? {}
-        state.calls.push({ domain, name, args })
+        state.calls.push({ name, args })
         const result = {
           content: [
-            {
-              type: 'text',
-              text: JSON.stringify({ ok: true, fake: true, domain, name, args: args ?? {} }),
-            },
+            { type: 'text', text: JSON.stringify({ ok: true, fake: true, name, args: args ?? {} }) },
           ],
         }
         return sendJson(res, 200, { jsonrpc: '2.0', id: message.id, result })

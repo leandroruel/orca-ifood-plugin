@@ -7,35 +7,38 @@
 //
 // Superfície de ferramentas:
 //   - 3 meta-ferramentas: ifood_connect, ifood_status, ifood_disconnect
-//   - as ~25 ferramentas dos quatro MCPs do iFood (User, Discovery, Cart, Order),
-//     descobertas em tempo de execução e roteadas para o gateway agêntico.
+//   - as ferramentas do gateway MCP do iFood (User, Discovery, Cart e Order num MCP
+//     só), descobertas em tempo de execução via tools/list e roteadas ao gateway.
 //
 // Transporte: JSON-RPC 2.0 linha a linha em stdin/stdout; logs vão para stderr.
 
 import readline from 'node:readline'
 import { loadConfig, VERSION } from './config.mjs'
-import { TokenManager, AuthRequiredError, requestDeviceCode, pollDeviceToken } from './auth.mjs'
-import { IfoodHub } from './hub.mjs'
+import { TokenManager, AuthRequiredError, interactiveLogin } from './auth.mjs'
+import { IfoodGateway } from './gateway.mjs'
 
 const SERVER_INFO = { name: 'ifood', title: 'iFood para Orca', version: VERSION }
 
-/** Quanto tempo ifood_connect espera a aprovação do usuário antes de devolver "pending". */
-const CONNECT_WAIT_MS = 90_000
+/** Quanto tempo ifood_connect espera o login terminar DENTRO da chamada antes de devolver "pending". */
+const CONNECT_WAIT_MS = 45_000
+/** Tempo máximo aguardando o usuário concluir o login no navegador (em background). */
+const LOGIN_TIMEOUT_MS = 10 * 60 * 1000
 
 const INSTRUCTIONS = [
-  'Ferramentas do iFood: buscar restaurantes, montar carrinho, finalizar pedido e acompanhar entrega.',
+  'Ferramentas do iFood: buscar restaurantes, montar carrinho, finalizar pedido e acompanhar entrega (gateway MCP único com os domínios User, Discovery, Cart e Order).',
+  '',
+  'Login: se ifood_status mostrar connected=false, chame ifood_connect. Ele abre o navegador do usuário para entrar na conta iFood (o callback é localhost, então o login precisa acontecer no MESMO computador onde o Orca roda). Se a chamada devolver status "pending", informe a URL ao usuário e chame ifood_status mais tarde para confirmar.',
   '',
   'Fluxo obrigatório de um pedido:',
-  '1) Se ifood_status mostrar connected=false, chame ifood_connect e repasse ao usuário o link e o código para ele aprovar no celular.',
-  '2) listAddresses (ou createAddress) para o endereço de entrega — SEMPRE primeiro.',
-  '3) searchOffers/browseOffers → getMerchant → getItem para escolher itens (nunca invente merchantId/itemId).',
-  '4) listCarts → createCart → addItemToCart (salve o cartItemId retornado).',
-  '5) getCartDeliveryMethods → setCartDelivery (obrigatório antes de submitOrder).',
-  '6) listPaymentMethods → setCartPayment (obrigatório antes de submitOrder).',
-  '7) Opcional: listVouchers → setVoucher com code+campaignId exatos.',
-  '8) getCart para revisar itens e totais e MOSTRAR ao usuário.',
-  '9) submitOrder SOMENTE com consentimento explícito do usuário nesta conversa (userConsent: true). Nunca finalize sem ele pedir para enviar o pedido.',
-  '10) trackOrder para acompanhar: siga agentHints.retryMessage e PARE quando agentHints.pollingStop for true. getOrder mostra os detalhes estáticos.',
+  '1) listAddresses (ou createAddress) para o endereço de entrega — SEMPRE primeiro.',
+  '2) searchOffers/browseOffers → getMerchant → getItem para escolher itens (nunca invente merchantId/itemId).',
+  '3) listCarts → createCart → addItemToCart (salve o cartItemId retornado).',
+  '4) getCartDeliveryMethods → setCartDelivery (obrigatório antes de submitOrder).',
+  '5) listPaymentMethods → setCartPayment (obrigatório antes de submitOrder).',
+  '6) Opcional: listVouchers → setVoucher com code+campaignId exatos.',
+  '7) getCart para revisar itens e totais e MOSTRAR ao usuário.',
+  '8) submitOrder SOMENTE com consentimento explícito do usuário nesta conversa (userConsent: true). Nunca finalize sem ele pedir para enviar o pedido.',
+  '9) trackOrder para acompanhar: siga agentHints.retryMessage e PARE quando agentHints.pollingStop for true. getOrder mostra os detalhes estáticos.',
   '',
   'Regras: IDs (merchantId, itemId, cartId, cartItemId, addressId, orderId, code/campaignId) vêm SEMPRE das respostas, nunca são inventados. Distinga cartItemId de itemId. Repasse status.description verbatim ao usuário, nunca o code. Mostra preços e tempo de entrega antes de finalizar.',
 ].join('\n')
@@ -44,14 +47,16 @@ const META_TOOLS = [
   {
     name: 'ifood_connect',
     description:
-      'Conecta a conta iFood do usuário (OAuth 2.1, fluxo "Pending Action"). Se já estiver conectado, retorna o status. ' +
-      'Caso contrário gera um link + código: repasse-os ao usuário para aprovar no celular e chame novamente (ou aguarde e cheque com ifood_status) até connected=true.',
+      'Conecta a conta iFood do usuário (OAuth 2.1 com PKCE). Abre o navegador dele para entrar na conta iFood ' +
+      '(o callback é localhost: o login deve acontecer no mesmo computador do Orca). Se já estiver conectado, retorna o status. ' +
+      'Se a resposta vier com status "pending", mostre a URL ao usuário e confirme depois com ifood_status.',
     inputSchema: { type: 'object', properties: {}, additionalProperties: false },
   },
   {
     name: 'ifood_status',
     description:
-      'Estado da conexão com o iFood: se está logado, até quando vale o token, ambiente (sandbox/produção) e saúde de cada MCP (user, discovery, cart, order). Use antes de fluxos longos para confirmar a conexão.',
+      'Estado da conexão com o iFood: se está logado, até quando vale o token, URLs do gateway e auth, e se as ' +
+      'ferramentas do gateway foram descobertas. Use antes de fluxos longos para confirmar a conexão.',
     inputSchema: { type: 'object', properties: {}, additionalProperties: false },
   },
   {
@@ -70,16 +75,16 @@ class IfoodMcpServer {
   constructor() {
     this.cfg = loadConfig()
     this.tokens = new TokenManager(this.cfg)
-    this.hub = new IfoodHub(this.cfg, this.tokens, log)
+    this.gateway = new IfoodGateway(this.cfg, this.tokens, log)
+    /** @type {{url: string | null, startedAt: number} | null} */
     this.pendingLogin = null
-    this.backgroundPoll = null
+    this.loginPromise = null
     log(
-      `[ifood] servidor iniciado (v${VERSION}, ambiente=${this.cfg.environment}, ` +
-        `auth=${this.cfg.authBaseUrl})`
+      `[ifood] servidor iniciado (v${VERSION}, gateway=${this.cfg.gatewayUrl}, auth=${this.cfg.authBaseUrl})`
     )
     if (this.tokens.current?.accessToken) {
       // já há tokens: descobre as ferramentas em background
-      this.hub.discover().catch((error) => log(`[ifood] descoberta inicial falhou: ${error.message}`))
+      this.gateway.discover().catch((error) => log(`[ifood] descoberta inicial falhou: ${error.message}`))
     }
   }
 
@@ -88,7 +93,7 @@ class IfoodMcpServer {
   }
 
   async handle(msg) {
-    const { id, method, params } = msg
+    const { method, params } = msg
     switch (method) {
       case 'initialize':
         return {
@@ -113,7 +118,7 @@ class IfoodMcpServer {
   }
 
   visibleTools() {
-    return [...META_TOOLS, ...this.hub.listTools()]
+    return [...META_TOOLS, ...this.gateway.listTools()]
   }
 
   async callTool(name, args) {
@@ -142,132 +147,125 @@ class IfoodMcpServer {
       }
     }
 
-    if (this.pendingLogin && Date.now() < this.pendingLogin.expiresAt) {
+    if (this.pendingLogin) {
       return {
         content: [
           {
             type: 'text',
-            text: JSON.stringify({
-              status: 'pending',
-              verificationUri: this.pendingLogin.verificationUri,
-              userCode: this.pendingLogin.userCode,
-              expiresAt: new Date(this.pendingLogin.expiresAt).toISOString(),
-              message:
-                'O usuário ainda não aprovou. Mostre o link e o código acima e chame ifood_connect de novo em ~30s.',
-            }),
+            text: JSON.stringify(
+              {
+                status: 'pending',
+                url: this.pendingLogin.url,
+                message:
+                  'O login no navegador ainda não foi concluído. Mostre a URL acima ao usuário ' +
+                  '(ela precisa ser aberta no mesmo computador onde o Orca roda) e chame ifood_status mais tarde.',
+              },
+              null,
+              2
+            ),
           },
         ],
       }
     }
 
-    let device
-    try {
-      device = await requestDeviceCode(this.cfg)
-    } catch (error) {
-      return errorResult(error)
-    }
-    this.pendingLogin = device
-    log(`[ifood] login pendente: código ${device.userCode} → ${device.verificationUri}`)
-
-    try {
-      const tokens = await pollDeviceToken(this.cfg, device, { timeoutMs: CONNECT_WAIT_MS })
-      if (tokens) {
-        this.finishLogin(tokens)
-        return {
-          content: [
-            {
-              type: 'text',
-              text:
-                'Conectado ao iFood com sucesso! As ferramentas de busca, carrinho e pedidos já estão disponíveis. ' +
-                'Siga o fluxo: listAddresses → searchOffers → createCart → ... → submitOrder (com consentimento do usuário).',
-            },
-          ],
-        }
-      }
-    } catch (error) {
+    this.pendingLogin = { url: null, startedAt: Date.now() }
+    this.loginPromise = interactiveLogin(this.cfg, {
+      timeoutMs: LOGIN_TIMEOUT_MS,
+      onUrl: (url) => {
+        if (this.pendingLogin) this.pendingLogin.url = url
+      },
+    }).catch((error) => {
       this.pendingLogin = null
-      this.backgroundPoll = null
-      return errorResult(error)
+      this.loginPromise = null
+      throw error
+    })
+
+    const outcome = await Promise.race([
+      this.loginPromise.then(
+        (result) => ({ done: true, result }),
+        (error) => ({ done: true, error })
+      ),
+      sleep(CONNECT_WAIT_MS).then(() => ({ done: false })),
+    ])
+
+    if (!outcome.done) {
+      // continua em background; o usuário conclui no navegador
+      this.loginPromise
+        .then((result) => this.finishLogin(result.tokens))
+        .catch((error) => {
+          log(`[ifood] login em background falhou: ${error.message}`)
+          this.pendingLogin = null
+        })
+      return {
+        content: [
+          {
+            type: 'text',
+            text: JSON.stringify(
+              {
+                status: 'pending',
+                url: this.pendingLogin?.url ?? '(abrindo o navegador…)',
+                message:
+                  'O navegador do usuário foi aberto para o login no iFood (se não abriu, informe a URL acima — ' +
+                  'ela precisa ser aberta no mesmo computador onde o Orca roda). Estou aguardando em background; ' +
+                  'chame ifood_status para conferir. Se expirar, chame ifood_connect de novo.',
+              },
+              null,
+              2
+            ),
+          },
+        ],
+      }
     }
 
-    // ainda pendente: continua o polling em background até o código expirar
-    this.startBackgroundPoll(device)
+    if (outcome.error) return errorResult(outcome.error)
+    this.finishLogin(outcome.result.tokens)
     return {
       content: [
         {
           type: 'text',
-          text: JSON.stringify(
-            {
-              status: 'pending',
-              verificationUri: device.verificationUri,
-              userCode: device.userCode,
-              expiresAt: new Date(device.expiresAt).toISOString(),
-              message:
-                'Peça ao usuário para abrir o link acima (ou digitar o código) e aprovar no app do iFood. ' +
-                'Estou aguardando em background; chame ifood_status para conferir. Se expirar, chame ifood_connect de novo.',
-            },
-            null,
-            2
-          ),
+          text:
+            'Conectado ao iFood com sucesso! As ferramentas de busca, carrinho e pedidos já estão disponíveis. ' +
+            'Siga o fluxo: listAddresses → searchOffers → createCart → ... → submitOrder (com consentimento do usuário).',
         },
       ],
     }
   }
 
-  startBackgroundPoll(device) {
-    if (this.backgroundPoll) return
-    this.backgroundPoll = (async () => {
-      try {
-        const tokens = await pollDeviceToken(this.cfg, device, {})
-        if (tokens) {
-          this.finishLogin(tokens)
-          log('[ifood] login aprovado em background')
-        }
-      } catch (error) {
-        log(`[ifood] polling em background falhou: ${error.message}`)
-      } finally {
-        this.pendingLogin = null
-        this.backgroundPoll = null
-      }
-    })()
-    this.backgroundPoll.catch(() => {})
-  }
-
   finishLogin(tokens) {
     this.tokens.set(tokens)
     this.pendingLogin = null
-    this.hub.reset()
-    this.hub
+    this.loginPromise = null
+    this.gateway.reset()
+    this.gateway
       .discover({ force: true })
-      .then(() => {
-        log(`[ifood] descobertas: ${this.hub.listTools().length} ferramentas do iFood`)
-        this.notifyToolsChanged()
-      })
+      .then(() => this.notifyToolsChanged())
       .catch((error) => log(`[ifood] descoberta pós-login falhou: ${error.message}`))
   }
 
   toolStatus() {
     const status = this.tokens.status()
-    const domains = this.hub.domainStatus()
+    const gateway = this.gateway.status()
     const report = {
       connected: status.connected && !status.expired,
       tokenExpired: status.expired,
       tokenExpiresAt: status.expiresAt ? new Date(status.expiresAt).toISOString() : null,
       scopes: status.scope,
-      environment: this.cfg.environment,
+      gatewayUrl: gateway.gatewayUrl,
       authBaseUrl: this.cfg.authBaseUrl,
-      gatewayBaseUrl: this.cfg.gatewayBaseUrl,
+      redirectUri: this.cfg.redirectUri,
       clientId: this.cfg.clientId || null,
       configPath: this.cfg.configPath,
       toolsPath: this.cfg.tokensPath,
-      domains,
-      discoveredTools: this.hub.listTools().length,
+      gateway: {
+        discovered: gateway.discovered,
+        toolCount: gateway.toolCount,
+        error: gateway.error,
+      },
     }
-    if (this.pendingLogin && Date.now() < this.pendingLogin.expiresAt) {
+    if (this.pendingLogin) {
       report.pendingLogin = {
-        verificationUri: this.pendingLogin.verificationUri,
-        userCode: this.pendingLogin.userCode,
-        expiresAt: new Date(this.pendingLogin.expiresAt).toISOString(),
+        url: this.pendingLogin.url,
+        startedAt: new Date(this.pendingLogin.startedAt).toISOString(),
       }
     }
     return { content: [{ type: 'text', text: JSON.stringify(report, null, 2) }] }
@@ -275,9 +273,9 @@ class IfoodMcpServer {
 
   async toolDisconnect() {
     const result = await this.tokens.revoke()
-    this.hub.reset()
+    this.gateway.reset()
     this.pendingLogin = null
-    this.backgroundPoll = null
+    this.loginPromise = null
     return {
       content: [
         {
@@ -294,19 +292,18 @@ class IfoodMcpServer {
     try {
       if (!this.tokens.current?.accessToken) {
         throw new AuthRequiredError(
-          'Você ainda não conectou sua conta iFood. Chame ifood_connect primeiro: ele gera um ' +
-            'link + código para o usuário aprovar no celular.'
+          'Você ainda não conectou sua conta iFood. Chame ifood_connect primeiro: ele abre o navegador ' +
+            'para o usuário entrar na conta iFood.'
         )
       }
-      await this.hub.ensureDiscovered()
-      const entry = this.hub.toolEntry(name)
-      if (!entry) {
+      await this.gateway.ensureDiscovered()
+      if (!this.gateway.toolEntry(name)) {
         throw new Error(
-          `Ferramenta "${name}" não encontrada. Ferramentas disponíveis: ` +
-            this.hub.listTools().map((tool) => tool.name).join(', ')
+          `Ferramenta "${name}" não encontrada no gateway do iFood. Ferramentas disponíveis: ` +
+            this.gateway.listTools().map((tool) => tool.name).join(', ')
         )
       }
-      const result = await this.hub.callTool(name, args)
+      const result = await this.gateway.callTool(name, args)
       // repassa o resultado MCP cru ({content, isError?, structuredContent?})
       return result ?? { content: [{ type: 'text', text: 'OK' }] }
     } catch (error) {
@@ -314,6 +311,8 @@ class IfoodMcpServer {
     }
   }
 }
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
 
 function errorResult(error) {
   const text = friendlyError(error)
@@ -327,13 +326,13 @@ function friendlyError(error) {
     if (error.status === 401 || error.status === 403) {
       return (
         'O iFood rejeitou a sessão (token inválido ou sem permissão). Rode ifood_disconnect e ' +
-        'ifood_connect de novo. Se persistir, confira os scopes do agente no portal do iFood.'
+        'ifood_connect de novo. Se persistir, confira os scopes e as credenciais do agente no portal do iFood.'
       )
     }
-    if (error.status === 404 || error.status === 405 || error.status === 302) {
+    if (error.status === 404 || error.status === 405) {
       return (
-        `O gateway do iFood respondeu HTTP ${error.status} — o endpoint pode ter mudado. ` +
-        'Confira endpoints em ~/.config/orca-ifood-mcp/config.json (veja o README, seção "Problemas comuns").'
+        `O gateway do iFood respondeu HTTP ${error.status} — a URL pode ter mudado. ` +
+        'Confira gatewayUrl em ~/.config/orca-ifood-mcp/config.json (veja o README, seção "Problemas comuns").'
       )
     }
     return `O gateway do iFood respondeu inesperadamente: ${error.message}`
