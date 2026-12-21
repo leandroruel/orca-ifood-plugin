@@ -1,0 +1,38 @@
+{
+  "name": "orca-ifood-plugin",
+  "version": "0.1.0",
+  "description": "Plugin do Orca + servidor MCP: peça comida no iFood pelos seus agentes (User, Discovery, Cart e Order MCPs).",
+  "type": "module",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/leandroruel/orca-ifood-plugin.git"
+  },
+  "homepage": "https://github.com/leandroruel/orca-ifood-plugin#readme",
+  "bin": {
+    "orca-ifood-plugin": "server/ifood-mcp.mjs",
+    "orca-ifood-login": "server/login.mjs"
+  },
+  "files": [
+    "server",
+    "orca-plugin.json",
+    "README.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "test": "node test/run-test.mjs",
+    "login": "node server/login.mjs",
+    "mcp": "node server/ifood-mcp.mjs"
+  },
+  "keywords": [
+    "orca",
+    "orca-plugin",
+    "mcp",
+    "mcp-server",
+    "ifood",
+    "delivery"
+  ]
+}

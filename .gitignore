@@ -1,0 +1,14 @@
+# dependências
+node_modules/
+
+# dados locais do plugin (tokens, logs, screenshots do Orca)
+.orca/
+*.log
+tokens.json
+
+# ambiente
+.env
+.env.*
+
+# sistema
+.DS_Store

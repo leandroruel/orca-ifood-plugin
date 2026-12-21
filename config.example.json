@@ -1,0 +1,20 @@
+{
+  "clientId": "coloque-aqui-o-client-id-do-seu-agente-no-portal-ifood",
+  "environment": "sandbox",
+
+  "clientSecret": "",
+
+  "authBaseUrl": "",
+  "gatewayBaseUrl": "",
+  "endpoints": {
+    "user": "",
+    "discovery": "",
+    "cart": "",
+    "order": ""
+  },
+
+  "scopes": "openid profile email phone address user:read user:write discovery:read cart:read cart:write order:read order:track",
+
+  "callTimeoutMs": 120000,
+  "discoveryTimeoutMs": 20000
+}

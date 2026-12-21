@@ -1,0 +1,27 @@
+{
+  "$schema": "https://raw.githubusercontent.com/stablyai/orca/main/docs/schemas/plugins/orca-plugin.v2.schema.json",
+  "manifestVersion": 2,
+  "execution": "declarative",
+  "id": "ifood",
+  "name": "iFood",
+  "version": "0.1.0",
+  "description": "Peça comida no iFood direto do Orca: busque restaurantes, monte o carrinho, finalize o pedido e acompanhe a entrega.",
+  "author": {
+    "name": "Leandro Ruel",
+    "url": "https://github.com/leandroruel"
+  },
+  "repository": "https://github.com/leandroruel/orca-ifood-plugin",
+  "license": "MIT",
+  "engines": {
+    "orca": ">=1.4.276"
+  },
+  "contributes": {
+    "mcpServers": [
+      {
+        "name": "ifood",
+        "command": "npx",
+        "args": ["-y", "github:leandroruel/orca-ifood-plugin"]
+      }
+    ]
+  }
+}
